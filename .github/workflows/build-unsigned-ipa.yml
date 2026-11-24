@@ -36,19 +36,10 @@ jobs:
 
       - name: Clone sing-box core
         run: |
-          git clone --depth 1 --branch testing \
-            https://github.com/huangenxu-prog/sing-box.git sing-box
-
-      - name: Apply REALITY X25519MLKEM768 compatibility patch
-        working-directory: sing-box
-        run: |
-          git fetch --depth=2 https://github.com/mkd47/sing-box.git 8b4a23018b53b62891b832a1c497f70be09c800c
-          git diff FETCH_HEAD^ FETCH_HEAD -- common/tls/reality_client.go > /tmp/reality-mlkem.patch
-          test -s /tmp/reality-mlkem.patch
-          git apply --check /tmp/reality-mlkem.patch
-          git apply /tmp/reality-mlkem.patch
-          git diff --check
-          git diff --stat
+          git init sing-box
+          git -C sing-box fetch --depth 1 https://github.com/SagerNet/sing-box.git 039d829d20c7bfb963dd73113afa9f2d1f080a70
+          git -C sing-box checkout --detach FETCH_HEAD
+          git -C sing-box rev-parse HEAD
 
       - name: Clone Apple client and submodules
         run: |
@@ -195,7 +186,7 @@ jobs:
           go-version-file: sing-box/go.mod
           cache-dependency-path: sing-box/go.sum
 
-      - name: Test REALITY compatibility patch
+      - name: Test upstream REALITY implementation
         working-directory: sing-box
         run: |
           go test -tags with_utls ./common/tls/
@@ -205,25 +196,6 @@ jobs:
         run: |
           go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
           go install github.com/sagernet/gomobile/cmd/gobind@v0.1.12
-
-      - name: Enable gVisor in Apple Libbox build
-        working-directory: sing-box
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          source = Path("cmd/internal/build_libbox/main.go")
-          text = source.read_text()
-          anchor = 'sharedTags = append(sharedTags, "with_quic",'
-          replacement = 'sharedTags = append(sharedTags, "with_gvisor", "with_quic",'
-          if text.count(anchor) != 1:
-              raise SystemExit("Could not uniquely locate shared Apple build tags")
-          text = text.replace(anchor, replacement, 1)
-          if '"with_gvisor"' not in text:
-              raise SystemExit("gVisor build tag was not added")
-          source.write_text(text)
-          print("Enabled with_gvisor for all Apple Libbox variants")
-          PY
 
       - name: Add runtime network-interface diagnostics (no behavior changes)
         run: |
