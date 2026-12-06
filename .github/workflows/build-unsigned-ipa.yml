@@ -43,8 +43,12 @@ jobs:
 
       - name: Clone Apple client and submodules
         run: |
-          git clone --depth 1 --branch dev --recurse-submodules \
-            https://github.com/SagerNet/sing-box-for-apple.git sing-box-for-apple
+          git init sing-box-for-apple
+          git -C sing-box-for-apple remote add origin https://github.com/SagerNet/sing-box-for-apple.git
+          git -C sing-box-for-apple fetch --depth 1 origin c9cea9bf1187ea9031dc380be344c10328f57dc4
+          git -C sing-box-for-apple checkout --detach FETCH_HEAD
+          git -C sing-box-for-apple submodule update --init --recursive
+          git -C sing-box-for-apple rev-parse HEAD
 
       - name: Apply Surge-inspired strategy group layout
         run: |
@@ -903,6 +907,90 @@ jobs:
               if "appendDiagnosticLog" in source or "DiagnosticLogView" in source or "NETWORK_DIAG" in source:
                   raise SystemExit(f"Temporary diagnostic code remains in {path}")
           print("Temporary debugging instrumentation removed; author logging preserved.")
+          PY
+
+      - name: Restore iOS copy-mode JSON profile import
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile")
+          menu = root / "NewProfileMenuView.swift"
+          view = root / "NewProfileView.swift"
+          helper = '''
+          #if os(iOS)
+          import UIKit
+
+          struct IOSCopyProfilePicker: UIViewControllerRepresentable {
+              let onPick: (URL) -> Void
+              func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+              func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+                  let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json], asCopy: true)
+                  picker.allowsMultipleSelection = false
+                  picker.delegate = context.coordinator
+                  return picker
+              }
+              func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+              final class Coordinator: NSObject, UIDocumentPickerDelegate {
+                  let onPick: (URL) -> Void
+                  init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+                  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+                      if let url = urls.first { onPick(url) }
+                  }
+              }
+          }
+          #endif
+          '''
+          s = menu.read_text()
+          anchor = '                #if !os(tvOS)\n                    FormButton {\n                        showQRScanner = true'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '''                #if os(iOS)
+                              FormButton {
+                                  showFileImporter = true
+                              } label: {
+                                  Label("Import from File", systemImage: "doc.badge.plus")
+                              }
+                          #endif
+          ''' + anchor, 1)
+          pattern = r'\.fileImporter\(\s*isPresented: \$showFileImporter,\s*allowedContentTypes: Self.importContentTypes,\s*allowsMultipleSelection: false\s*\) \{ result in\s*handleFileImport\(result\)\s*\}'
+          matches = list(re.finditer(pattern, s))
+          assert len(matches) == 2
+          m = matches[-1]
+          s = s[:m.start()] + '''.sheet(isPresented: $showFileImporter) {
+                          IOSCopyProfilePicker { url in
+                              do {
+                                  let content = try String(contentsOf: url, encoding: .utf8)
+                                  showFileImporter = false
+                                  localImportRequest = NewProfileView.LocalImportRequest(name: url.deletingPathExtension().lastPathComponent, configContent: content)
+                              } catch {
+                                  showFileImporter = false
+                                  alert = AlertState(action: "read imported profile file", error: error)
+                              }
+                          }
+                      }''' + s[m.end():]
+          menu.write_text(s + helper)
+          s = view.read_text()
+          anchor = 'FormPickerOption(false, String(localized: "Create New")),'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, anchor + '\n            FormPickerOption(true, String(localized: "Import")),', 1)
+          start = s.rfind('.fileImporter(')
+          assert start >= 0
+          end = s.index('\n            #endif', start)
+          s = s[:start] + '''.sheet(isPresented: $viewModel.pickerPresented) {
+                          IOSCopyProfilePicker { url in
+                              do {
+                                  viewModel.fileURL = url
+                                  viewModel.fileContent = try String(contentsOf: url, encoding: .utf8)
+                                  viewModel.pickerPresented = false
+                              } catch {
+                                  viewModel.fileContent = nil
+                                  viewModel.pickerPresented = false
+                                  viewModel.alert = AlertState(action: "read imported profile file", error: error)
+                              }
+                          }
+                      }''' + s[end:]
+          view.write_text(s)
+          print("Restored both iOS JSON import paths using copy mode")
           PY
 
       - name: Build unsigned iOS IPA
