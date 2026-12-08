@@ -49,6 +49,7 @@ jobs:
           git -C sing-box-for-apple checkout --detach FETCH_HEAD
           git -C sing-box-for-apple submodule update --init --recursive
           git -C sing-box-for-apple rev-parse HEAD
+          test "$(git -C sing-box-for-apple/Frameworks/Runestone rev-parse HEAD)" = baeb3cbf8332d26b4f7b4c175a01f288ebbf3e7f
 
       - name: Apply Surge-inspired strategy group layout
         run: |
@@ -189,6 +190,846 @@ jobs:
         with:
           go-version-file: sing-box/go.mod
           cache-dependency-path: sing-box/go.sum
+
+      - name: Reproduce and repair WebSocket request query handling
+        working-directory: sing-box
+        run: |
+          set -euo pipefail
+          cat >transport/v2raywebsocket/shallow_query_regression_test.go <<'GO'
+          package v2raywebsocket
+
+          import (
+              "context"
+              "crypto/sha1"
+              "encoding/base64"
+              "fmt"
+              "net"
+              "net/http"
+              "net/http/httptest"
+              "testing"
+              "time"
+
+              "github.com/sagernet/sing-box/option"
+              M "github.com/sagernet/sing/common/metadata"
+          )
+
+          func TestShallowWSQueryHandshake(t *testing.T) {
+              const want = "/msg?e=TEST%2FVALUE&x=1"
+              requests := make(chan string, 1)
+              server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+                  requests <- r.RequestURI
+                  if r.RequestURI != want {
+                      http.Error(w, "wrong request target", http.StatusBadRequest)
+                      return
+                  }
+                  conn, rw, err := w.(http.Hijacker).Hijack()
+                  if err != nil { return }
+                  defer conn.Close()
+                  digest := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+                  fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", base64.StdEncoding.EncodeToString(digest[:]))
+                  rw.Flush()
+              }))
+              defer server.Close()
+              addr := server.Listener.Addr().String()
+              transport, err := NewClient(context.Background(), nil, M.ParseSocksaddr(addr), option.V2RayWebsocketOptions{Path: want}, nil)
+              if err != nil { t.Fatal(err) }
+              client := transport.(*Client)
+              conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+              if err != nil { t.Fatal(err) }
+              defer conn.Close()
+              upgraded, err := client.upgrade(conn, &client.requestURL, client.headers)
+              select {
+              case got := <-requests:
+                  if got != want {
+                      t.Fatalf("WS_QUERY_MISMATCH got=%q want=%q handshake=%v", got, want, err)
+                  }
+              case <-time.After(5*time.Second):
+                  t.Fatal("local handshake did not receive a request")
+              }
+              if err != nil { t.Fatal(err) }
+              upgraded.Close()
+          }
+
+          func TestShallowWSQueryRequestURI(t *testing.T) {
+              for _, tc := range []struct{ input, want string }{
+                  {"/msg?e=TEST", "/msg?e=TEST"},
+                  {"/?e=TEST", "/?e=TEST"},
+                  {"/msg", "/msg"},
+                  {"", "/"},
+                  {"/msg?", "/msg?"},
+                  {"/msg?e=TEST%2FVALUE&x=1&x=2", "/msg?e=TEST%2FVALUE&x=1&x=2"},
+                  {"/msg%3Fliteral", "/msg%3Fliteral"},
+              } {
+                  transport, err := NewClient(context.Background(), nil, M.ParseSocksaddr("127.0.0.1:80"), option.V2RayWebsocketOptions{Path: tc.input}, nil)
+                  if err != nil { t.Fatal(err) }
+                  client := transport.(*Client)
+                  if got := client.requestURL.RequestURI(); got != tc.want {
+                      t.Errorf("input=%q got=%q want=%q", tc.input, got, tc.want)
+                  }
+              }
+          }
+          GO
+          gofmt -w transport/v2raywebsocket/shallow_query_regression_test.go
+          # Require an actual locally observed wrong request target on the original core.
+          if go test ./transport/v2raywebsocket -run '^TestShallowWSQueryHandshake        working-directory: sing-box
+        run: |
+          go test -tags with_utls ./common/tls/
+
+      - name: Install gomobile tools
+        working-directory: sing-box
+        run: |
+          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
+          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.12
+
+      - name: Add runtime network-interface diagnostics (no behavior changes)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          go = Path("sing-box/route/network.go")
+          source = go.read_text()
+          anchor = "\t\toldInterfaces := r.networkInterfaces.Load()\n\t\tnewInterfaces := common.Filter(interfaces, func(it adapter.NetworkInterface) bool {"
+          replacement = "\t\tif C.IsDarwin {\n\t\t\tr.logger.Error(\"NETWORK_DIAG interfaces before net.FlagUp filter: \", strings.Join(common.Map(interfaces, func(it adapter.NetworkInterface) string {\n\t\t\t\treturn F.ToString(\"name=\", it.Name, \" index=\", it.Index, \" flags=\", it.Flags, \" type=\", it.Type)\n\t\t\t}), \" | \"))\n\t\t}\n" + anchor
+          if source.count(anchor) != 1:
+              raise SystemExit("Go diagnostic insertion anchor is not unique")
+          source = source.replace(anchor, replacement, 1)
+          anchor2 = "\t\tr.networkInterfaces.Store(newInterfaces)\n\t\tif len(newInterfaces) > 0"
+          replacement2 = "\t\tr.networkInterfaces.Store(newInterfaces)\n\t\tif C.IsDarwin {\n\t\t\tr.logger.Error(\"NETWORK_DIAG interfaces after net.FlagUp filter: count=\", len(newInterfaces))\n\t\t}\n\t\tif len(newInterfaces) > 0"
+          if source.count(anchor2) != 1:
+              raise SystemExit("Go filtered-count insertion anchor is not unique")
+          go.write_text(source.replace(anchor2, replacement2, 1))
+
+          swift = Path("sing-box-for-apple/Library/Network/ExtensionPlatformInterface.swift")
+          source = swift.read_text()
+          anchor = "        let path = nwMonitor.currentPath\n        if path.status == .unsatisfied {"
+          replacement = "        let path = nwMonitor.currentPath\n        NSLog(\"[sing-box] NETWORK_DIAG NWPath status=%@ interfaces=%@\", String(describing: path.status), path.availableInterfaces.map { \"\\($0.name)#\\($0.index)/\\($0.type)\" }.joined(separator: \",\"))\n        if path.status == .unsatisfied {"
+          if source.count(anchor) != 1:
+              raise SystemExit("Swift NWPath diagnostic insertion anchor is not unique")
+          swift.write_text(source.replace(anchor, replacement, 1))
+          print("Added diagnostic-only logs for NWPath interfaces and Go net.FlagUp filtering")
+          PY
+
+      - name: Build Libbox framework
+        working-directory: sing-box
+        run: |
+          go run ./cmd/internal/build_libbox -target apple
+
+      - name: Make shared directory initialization fail-safe
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = Path("sing-box-for-apple/Library/Shared/FilePath.swift")
+          text = source.read_text()
+          old = "    private static let defaultSharedDirectory: URL! = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupName)"
+          new = """    private static let defaultSharedDirectory: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupName)
+
+              private static let resolvedSharedDirectory: URL = {
+                  if let sharedDirectory = defaultSharedDirectory {
+                      return sharedDirectory
+                  }
+                  let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                      ?? FileManager.default.temporaryDirectory
+                  let fallbackDirectory = applicationSupport.appendingPathComponent(packageName, isDirectory: true)
+                  try? FileManager.default.createDirectory(at: fallbackDirectory, withIntermediateDirectories: true)
+                  NSLog("[sing-box] App Group container unavailable; using local fallback directory: %@", fallbackDirectory.path)
+                  return fallbackDirectory
+              }()"""
+          if old in text:
+              text = text.replace(old, new, 1)
+          if "private static let resolvedSharedDirectory: URL" not in text:
+              raise SystemExit("Could not establish resolvedSharedDirectory; refusing unsafe patch")
+          marker = "#if os(iOS)"
+          head, tail = text.split(marker, 1)
+          tail = tail.replace("defaultSharedDirectory", "resolvedSharedDirectory")
+          tail = tail.replace("resolvedSharedDirectory!", "resolvedSharedDirectory")
+          source.write_text(head + marker + tail)
+          print("FilePath now handles an unavailable shared container without force-unwrapping nil")
+          PY
+
+      - name: Add shared diagnostics log and visible profile import errors
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          base = Path("sing-box-for-apple")
+          fp = base / "Library/Shared/FilePath.swift"
+          text = fp.read_text()
+          anchor = "    public static let groupName = AppConfiguration.appGroupID\n"
+          additions = '''
+              public static var diagnosticLogURL: URL {
+                  resolvedSharedDirectory.appendingPathComponent("diagnostics.log", isDirectory: false)
+              }
+
+              public static var appGroupContainerPath: String {
+                  defaultSharedDirectory?.path ?? "UNAVAILABLE"
+              }
+
+              public static func appendDiagnosticLog(_ message: String) {
+                  let groupPath = defaultSharedDirectory?.path ?? "UNAVAILABLE"
+                  let timestamp = ISO8601DateFormatter().string(from: Date())
+                  let line = "[\\(timestamp)] [\\(ProcessInfo.processInfo.processName)] AppGroupID=\\(groupName) AppGroupContainer=\\(groupPath) LogPath=\\(diagnosticLogURL.path) \\(message)\\n"
+                  do {
+                      try FileManager.default.createDirectory(at: resolvedSharedDirectory, withIntermediateDirectories: true)
+                      if !FileManager.default.fileExists(atPath: diagnosticLogURL.path) {
+                          FileManager.default.createFile(atPath: diagnosticLogURL.path, contents: nil)
+                      }
+                      let handle = try FileHandle(forWritingTo: diagnosticLogURL)
+                      defer { try? handle.close() }
+                      try handle.seekToEnd()
+                      try handle.write(contentsOf: Data(line.utf8))
+                  } catch {
+                      NSLog("[sing-box] DIAGNOSTIC_LOG_WRITE_FAILED path=%@ error=%@", diagnosticLogURL.path, error.localizedDescription)
+                  }
+              }
+
+              public static func readDiagnosticLog() -> String {
+                  (try? String(contentsOf: diagnosticLogURL, encoding: .utf8)) ?? "No diagnostic log found at: \\(diagnosticLogURL.path)"
+              }
+          '''
+          if "public static func appendDiagnosticLog" not in text:
+              if text.count(anchor) != 1:
+                  raise SystemExit("FilePath groupName anchor missing or ambiguous")
+              text = text.replace(anchor, anchor + additions, 1)
+              fp.write_text(text)
+
+          ext = base / "Library/Network/ExtensionProvider.swift"
+          text = ext.read_text()
+          start = "    override open func startTunnel(options startOptions: [String: NSObject]?) async throws {"
+          insert = start + '\n        FilePath.appendDiagnosticLog("VPN_EXTENSION_START groupContainer=\\(FilePath.appGroupContainerPath)")'
+          if "VPN_EXTENSION_START groupContainer=" not in text:
+              if text.count(start) != 1:
+                  raise SystemExit("Extension startTunnel anchor missing or ambiguous")
+              text = text.replace(start, insert, 1)
+              ext.write_text(text)
+
+          model = base / "ApplicationLibrary/Views/Profile/NewProfileViewModel.swift"
+          text = model.read_text()
+          init_anchor = "        super.init()\n"
+          if "APP_START profile-import-view-model" not in text:
+              if text.count(init_anchor) != 1:
+                  raise SystemExit("NewProfileViewModel init anchor missing or ambiguous")
+              text = text.replace(init_anchor, init_anchor + '        FilePath.appendDiagnosticLog("APP_START profile-import-view-model groupContainer=\\(FilePath.appGroupContainerPath)")\n', 1)
+
+          catch_line = 'alert = AlertState(action: "create profile", error: error)'
+          catch_line_replacement = """let selectedPath = fileURL?.path ?? "(no file URL)"
+                      FilePath.appendDiagnosticLog("PROFILE_CREATE_FAILED filePath=\\(selectedPath) error=\\(error.localizedDescription)")
+                      if profileType == .local && fileImport {
+                          alert = AlertState(errorMessage: "读配置失败\\n文件路径：\\(selectedPath)\\n错误原因：\\(error.localizedDescription)")
+                      } else {
+                          alert = AlertState(action: "create profile", error: error)
+                      }"""
+          if "PROFILE_CREATE_FAILED filePath=" not in text:
+              if text.count(catch_line) != 1:
+                  raise SystemExit(f"Expected one create-profile error assignment, found {text.count(catch_line)}")
+              text = text.replace(catch_line, catch_line_replacement, 1)
+
+
+          text = text.replace(
+              'configContent = importedFileContent',
+              'configContent = importedFileContent\n                              FilePath.appendDiagnosticLog("PROFILE_IMPORT_CONTENT_READY filePath=\\(fileURL?.path ?? "(captured content)") bytes=\\(configContent.utf8.count)")',
+              1
+          )
+          model.write_text(text)
+
+          view = base / "ApplicationLibrary/Views/Profile/NewProfileView.swift"
+          text = view.read_text()
+          old = "viewModel.fileURL = urls[0]"
+          new = '''let selectedURL = urls[0]
+                              viewModel.fileURL = selectedURL
+                              do {
+                                  let content = try selectedURL.withSecurityScopedAccess {
+                                      try String(contentsOf: selectedURL, encoding: .utf8)
+                                  }
+                                  viewModel.fileContent = content
+                                  FilePath.appendDiagnosticLog("FILE_READ_OK filePath=\\(selectedURL.path) bytes=\\(content.utf8.count)")
+                              } catch {
+                                  viewModel.fileContent = nil
+                                  FilePath.appendDiagnosticLog("FILE_READ_FAILED filePath=\\(selectedURL.path) error=\\(error.localizedDescription)")
+                                  viewModel.alert = AlertState(errorMessage: "读配置失败\\n文件路径：\\(selectedURL.path)\\n错误原因：\\(error.localizedDescription)")
+                              }'''
+          count = text.count(old)
+          if count == 2:
+              text = text.replace(old, new)
+          elif count != 0:
+              raise SystemExit(f"Expected two file importer callbacks, found {count}")
+          
+          if "诊断日志" not in text:
+              section = '''
+                  Section("诊断") {
+                      NavigationLink("查看诊断日志") {
+                          DiagnosticLogView()
+                      }
+                      if #available(iOS 16.0, macOS 13.0, *) {
+                          ShareLink("分享诊断日志", item: FilePath.diagnosticLogURL)
+                      }
+                  }
+              '''
+              form_anchor = "            #if os(iOS) || os(tvOS)\n                Section {"
+              if text.count(form_anchor) != 1:
+                  raise SystemExit("Could not locate profile form insertion point for diagnostics")
+              text = text.replace(form_anchor, section + "\n" + form_anchor, 1)
+              text += '''
+
+          private struct DiagnosticLogView: View {
+              @State private var logText = ""
+
+              var body: some View {
+                  ScrollView {
+                      Text(logText.isEmpty ? "暂无诊断日志" : logText)
+                          .font(.system(.caption, design: .monospaced))
+                          .textSelection(.enabled)
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                          .padding()
+                  }
+                  .navigationTitle("诊断日志")
+                  .onAppear {
+                      logText = FilePath.readDiagnosticLog()
+                  }
+              }
+          }
+          '''
+          view.write_text(text)
+
+          print("Added shared App Group diagnostic log, startup checks, file-read details, and in-app view/share UI.")
+          PY
+
+      - name: Allow selecting JSON configuration files in both iOS importers
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          menu = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile/NewProfileMenuView.swift")
+          lines = menu.read_text().splitlines()
+          marker = "private static var importContentTypes: [UTType] {"
+          matches = [i for i, line in enumerate(lines) if marker in line]
+          if len(matches) != 1:
+              raise SystemExit(f"Expected one importContentTypes declaration, found {len(matches)}")
+          start = matches[0]
+          end = next((i for i in range(start + 1, len(lines)) if lines[i].strip() == "}"), None)
+          if end is None:
+              raise SystemExit("Could not locate importContentTypes closing brace")
+          lines[start + 1:end] = ["            [.data]"]
+          text = "\n".join(lines) + "\n"
+
+          old_dispatch = 'if url.pathExtension.lowercased() == "json"'
+          new_dispatch = 'if url.pathExtension.lowercased() != "bpf"'
+          if text.count(old_dispatch) != 1:
+              raise SystemExit("Could not uniquely locate menu JSON import dispatch")
+          text = text.replace(old_dispatch, new_dispatch, 1)
+          menu.write_text(text)
+
+          profile = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile/NewProfileView.swift")
+          view = profile.read_text()
+          old_picker = "allowedContentTypes: [.json]"
+          if view.count(old_picker) != 2:
+              raise SystemExit(f"Expected two profile JSON pickers, found {view.count(old_picker)}")
+          profile.write_text(view.replace(old_picker, "allowedContentTypes: [.data]"))
+
+          print("Both iOS importers accept generic data files; Swift braces preserved")
+          PY
+
+      - name: Fix local file URL access during profile import
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          cases = [
+              (
+                  Path("sing-box-for-apple/ApplicationLibrary/Views/Profile/NewProfileMenuView.swift"),
+                  r'try url\.withRequiredSecurityScopedAccess\([\s\S]*?\)\s*\{\s*try Data\(contentsOf: url\)\s*\}',
+                  "try url.withSecurityScopedAccess {\n                            try Data(contentsOf: url)\n                        }",
+              ),
+              (
+                  Path("sing-box-for-apple/ApplicationLibrary/Views/Profile/NewProfileViewModel.swift"),
+                  r'configContent = try fileURL\.withRequiredSecurityScopedAccess\([\s\S]*?\)\s*\{\s*try String\(contentsOf: fileURL\)\s*\}',
+                  "configContent = try fileURL.withSecurityScopedAccess {\n                                try String(contentsOf: fileURL)\n                            }",
+              ),
+          ]
+
+          for path, pattern, replacement in cases:
+              source = path.read_text()
+              updated, count = re.subn(pattern, lambda _: replacement, source, count=1)
+              if count != 1:
+                  raise SystemExit(f"Expected exactly one target file-read block in {path}, found {count}")
+              path.write_text(updated)
+              print(f"Patched {path}")
+          PY
+
+      - name: Read imported configuration while file-provider access is active
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile")
+          menu = root / "NewProfileMenuView.swift"
+          source = menu.read_text()
+          old = 'localImportRequest = NewProfileView.LocalImportRequest(name: fileName, fileURL: url)'
+          new = '''let configContent = try url.withSecurityScopedAccess {
+                                  try String(contentsOf: url, encoding: .utf8)
+                              }
+                              localImportRequest = NewProfileView.LocalImportRequest(name: fileName, configContent: configContent)'''
+          if source.count(old) != 1:
+              raise SystemExit("Expected one JSON import handoff in menu")
+          menu.write_text(source.replace(old, new, 1))
+
+          view = root / "NewProfileView.swift"
+          source = view.read_text()
+          pattern = r'public struct LocalImportRequest: Hashable, Identifiable \{.*?\n    \}'
+          replacement = '''public struct LocalImportRequest: Hashable, Identifiable {
+                  public var id: String { name + configContent }
+                  public let name: String
+                  public let configContent: String
+
+                  public init(name: String, configContent: String) {
+                      self.name = name
+                      self.configContent = configContent
+                  }
+              }'''
+          source, count = re.subn(pattern, replacement, source, count=1, flags=re.S)
+          if count != 1:
+              raise SystemExit("Could not replace LocalImportRequest declaration")
+          view.write_text(source)
+
+          model = root / "NewProfileViewModel.swift"
+          source = model.read_text()
+          anchor = "    @Published public var fileURL: URL?\n"
+          if source.count(anchor) != 1:
+              raise SystemExit("fileURL property anchor missing")
+          source = source.replace(anchor, anchor + "    @Published public var fileContent: String?\n", 1)
+
+          old = "            fileURL = localImportRequest.fileURL"
+          if source.count(old) != 1:
+              raise SystemExit("LocalImportRequest initializer handoff missing")
+          source = source.replace(old, "            fileContent = localImportRequest.configContent", 1)
+
+          anchor = "        let fileURL = await fileURL\n"
+          if source.count(anchor) != 1:
+              raise SystemExit("Background fileURL capture missing")
+          source = source.replace(anchor, anchor + "        let importedFileContent = await fileContent\n", 1)
+
+          pattern = r'guard let fileURL else \{\s*throw NSError\(domain: "NewProfileViewModel".*?\n\s*\}\s*configContent = try fileURL\.withSecurityScopedAccess \{\s*try String\(contentsOf: fileURL\)\s*\}'
+          replacement = '''guard let importedFileContent else {
+                                  throw NSError(domain: "NewProfileViewModel", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "Missing imported file content")])
+                              }
+                              configContent = importedFileContent'''
+          source, count = re.subn(pattern, replacement, source, count=1, flags=re.S)
+          if count != 1:
+              raise SystemExit("Could not replace deferred URL read in profile creation")
+          model.write_text(source)
+
+          print("Patched menu JSON import to read during security scope; profile creation now validates and saves captured UTF-8 text.")
+          PY
+
+      - name: Remove the broken file-import menu entry on iOS
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile/NewProfileMenuView.swift")
+          source = path.read_text()
+          label = 'Label("Import from File"'
+          if source.count(label) != 1:
+              raise SystemExit(f"Expected one file-import menu label, found {source.count(label)}")
+          label_at = source.index(label)
+          start = source.rfind("#if !os(tvOS)", 0, label_at)
+          end_at = source.find("#endif", label_at)
+          if start < 0 or end_at < 0:
+              raise SystemExit("Could not locate the conditional file-import menu block")
+          end = end_at + len("#endif")
+          block = source[start:end]
+          if "showFileImporter = true" not in block:
+              raise SystemExit("Located block is not the file-import menu action")
+          updated = source[:start] + source[end:]
+          if 'Label("Import from File"' in updated:
+              raise SystemExit("File import menu label still exists")
+          if 'Label("Create Manually"' not in updated:
+              raise SystemExit("Manual profile creation entry unexpectedly missing")
+          path.write_text(updated)
+          print("Removed only the Import from File menu item; manual creation remains.")
+          PY
+
+      - name: Verify native SwiftUI file importer on iOS
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile/NewProfileMenuView.swift")
+          source = path.read_text()
+          if ".fileImporter(" not in source:
+              raise SystemExit("Native SwiftUI fileImporter is missing")
+          if "handleFileImport(result)" not in source:
+              raise SystemExit("Native importer callback is not connected")
+          if "IOSNativeDocumentPicker" in source:
+              raise SystemExit("Unexpected UIKit document picker remains in source")
+          print("Verified native SwiftUI importer and callback; no replacement required.")
+          PY
+
+      - name: Ignore picker cancellation and trace file import stages
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile/NewProfileMenuView.swift")
+          source = path.read_text()
+
+          # Instrument only the menu import handler; do not depend on indentation
+          # or on a particular spelling of the JSON read implementation.
+          pattern = r'(private func handleFileImport\(_ result: Result<\[URL\], Error>\) \{\s*Task \{ @MainActor in)'
+          source, count = re.subn(pattern, r'\1\n                FilePath.appendDiagnosticLog("FILE_IMPORT_HANDLER_ENTER")', source, count=1)
+          if count != 1:
+              raise SystemExit("Could not locate handleFileImport entry")
+
+          result_line = "let urls = try result.get()"
+          if source.count(result_line) != 1:
+              raise SystemExit(f"Expected one result.get() in menu handler, found {source.count(result_line)}")
+          source = source.replace(result_line, 'FilePath.appendDiagnosticLog("FILE_IMPORT_RESULT_RECEIVED")\n                    ' + result_line, 1)
+
+          selected_pattern = r'(guard let url = urls\.first else \{ return \})'
+          source, count = re.subn(
+              selected_pattern,
+              r'guard let url = urls.first else { FilePath.appendDiagnosticLog("FILE_IMPORT_EMPTY_URL_LIST"); return }\n                    FilePath.appendDiagnosticLog("FILE_IMPORT_SELECTED path=\\(url.path) extension=\\(url.pathExtension.lowercased())")',
+              source,
+              count=1
+          )
+          if count != 1:
+              raise SystemExit("Could not locate selected URL guard")
+
+          catch_line = 'alert = AlertState(action: "read imported profile file", error: error)'
+          if source.count(catch_line) != 1:
+              raise SystemExit(f"Expected one import error handler, found {source.count(catch_line)}")
+          catch_replacement = '''if let cocoaError = error as? CocoaError, cocoaError.code == .userCancelled {
+                          FilePath.appendDiagnosticLog("FILE_IMPORT_CANCELLED_IGNORED")
+                          return
+                      }
+                      FilePath.appendDiagnosticLog("FILE_IMPORT_FAILED error=\\(error.localizedDescription)")
+                      alert = AlertState(action: "read imported profile file", error: error)'''
+          source = source.replace(catch_line, catch_replacement, 1)
+
+          path.write_text(source)
+          print("Picker cancellation is silent; handler, result, selected URL and failure stages are logged.")
+          PY
+
+      - name: Read selected files immediately inside importer callback
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile/NewProfileMenuView.swift")
+          source = path.read_text()
+          pattern = r'        private func handleFileImport\(_ result: Result<\[URL\], Error>\) \{[\s\S]*?\n        \}'
+          replacement = r'''        private func handleFileImport(_ result: Result<[URL], Error>) {
+                  FilePath.appendDiagnosticLog("FILE_IMPORT_HANDLER_ENTER")
+                  do {
+                      let urls = try result.get()
+                      FilePath.appendDiagnosticLog("FILE_IMPORT_RESULT_RECEIVED count=\(urls.count)")
+                      guard let url = urls.first else {
+                          FilePath.appendDiagnosticLog("FILE_IMPORT_EMPTY_URL_LIST")
+                          return
+                      }
+                      let fileExtension = url.pathExtension.lowercased()
+                      FilePath.appendDiagnosticLog("FILE_IMPORT_SELECTED path=\(url.path) extension=\(fileExtension)")
+
+                      if fileExtension != "bpf" {
+                          let fileName = url.deletingPathExtension().lastPathComponent
+                          do {
+                              let configContent = try url.withRequiredSecurityScopedAccess(
+                                  or: NSError(domain: "NewProfileMenuView", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "Missing access to selected file")])
+                              ) {
+                                  try String(contentsOf: url, encoding: .utf8)
+                              }
+                              FilePath.appendDiagnosticLog("FILE_READ_OK bytes=\(configContent.utf8.count)")
+                              localImportRequest = NewProfileView.LocalImportRequest(name: fileName, configContent: configContent)
+                              FilePath.appendDiagnosticLog("PROFILE_IMPORT_CONTENT_READY name=\(fileName) bytes=\(configContent.utf8.count)")
+                          } catch {
+                              FilePath.appendDiagnosticLog("FILE_READ_FAILED error=\(error.localizedDescription)")
+                              alert = AlertState(errorMessage: "读配置失败\n文件：\(fileName)\n错误原因：\(error.localizedDescription)")
+                          }
+                          return
+                      }
+
+                      let data = try url.withRequiredSecurityScopedAccess(
+                          or: NSError(domain: "NewProfileMenuView", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "Missing access to selected file")])
+                      ) {
+                          try Data(contentsOf: url)
+                      }
+                      let content = try LibboxProfileContent.from(data)
+
+                      alert = AlertState(
+                          title: String(localized: "Import Profile"),
+                          message: String(localized: "Are you sure to import profile \(content.name)?"),
+                          primaryButton: .default(String(localized: "Import")) {
+                              Task {
+                                  do {
+                                      try await content.importProfile()
+                                      environments.profileUpdate.send()
+                                      complete()
+                                  } catch {
+                                      alert = AlertState(action: "import profile", error: error)
+                                  }
+                              }
+                          },
+                          secondaryButton: .cancel()
+                      )
+                  } catch {
+                      if let cocoaError = error as? CocoaError, cocoaError.code == .userCancelled {
+                          FilePath.appendDiagnosticLog("FILE_IMPORT_CANCELLED")
+                          return
+                      }
+                      FilePath.appendDiagnosticLog("FILE_IMPORT_FAILED error=\(error.localizedDescription)")
+                      alert = AlertState(action: "read imported profile file", error: error)
+                  }
+              }'''
+          updated, count = re.subn(pattern, lambda _: replacement, source, count=1)
+          if count != 1:
+              raise SystemExit(f"Expected one handleFileImport function, found {count}")
+          path.write_text(updated)
+          print("Replaced deferred file read with immediate security-scoped read in SwiftUI importer callback.")
+          PY
+
+      - name: Use loopback TCP for iOS command channel
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          secret = "sb-ios-local-command-7f4a9c2e81d6b305"
+
+          app = Path("sing-box-for-apple/Library/Shared/ServiceSetup.swift")
+          text = app.read_text()
+          app_anchor = "        options.platformMetadata = PlatformMetadata.json()"
+          app_insert = app_anchor + f"""
+
+                  #if os(iOS)
+                      options.commandServerListenPort = 17990
+                      options.commandServerSecret = "{secret}"
+                  #endif"""
+          if text.count(app_anchor) != 1:
+              raise SystemExit("Could not uniquely locate app ServiceSetup platformMetadata")
+          text = text.replace(app_anchor, app_insert, 1)
+          app.write_text(text)
+
+          extension = Path("sing-box-for-apple/Library/Network/ExtensionProvider.swift")
+          text = extension.read_text()
+          extension_anchor = "        options.platformMetadata = platformMetadata()"
+          extension_insert = extension_anchor + f"""
+
+                  #if os(iOS)
+                      options.commandServerListenPort = 17990
+                      options.commandServerSecret = "{secret}"
+                  #endif"""
+          if text.count(extension_anchor) != 1:
+              raise SystemExit("Could not uniquely locate ExtensionProvider platformMetadata")
+          text = text.replace(extension_anchor, extension_insert, 1)
+          extension.write_text(text)
+
+          print("iOS app and Packet Tunnel now share authenticated loopback TCP command channel on 127.0.0.1:17990")
+          PY
+
+      - name: Patch iOS 16 availability boundary
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = Path("sing-box-for-apple/SFI/MainView.swift")
+          text = source.read_text()
+          declaration = "    private func sidebarPageContent(for page: NavigationPage, remoteControlInToolbar: Bool) -> some View {"
+          annotated = "    @available(iOS 16.0, *)\n" + declaration
+
+          if annotated in text:
+              print("Availability annotation already present; no change needed")
+          elif text.count(declaration) == 1:
+              source.write_text(text.replace(declaration, annotated, 1))
+              print("Marked sidebarPageContent as iOS 16+, matching its only call sites")
+          else:
+              raise SystemExit("Expected MainView.swift declaration exactly once; refusing unsafe patch")
+          PY
+
+      - name: Expose sing-box Documents folder in Files app
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          project = Path("sing-box-for-apple/sing-box.xcodeproj/project.pbxproj")
+          lines = project.read_text().splitlines()
+          app_configs = [i for i, line in enumerate(lines) if "INFOPLIST_FILE = SFI/Info.plist;" in line]
+          if len(app_configs) != 2:
+              raise SystemExit(f"Expected 2 SFI app configurations, found {len(app_configs)}")
+
+          inserted = 0
+          for start in app_configs:
+              end = next((i for i in range(start, min(start + 80, len(lines)))
+                          if "INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;" in lines[i]), None)
+              if end is None:
+                  raise SystemExit(f"Could not find document-location setting near line {start + 1}")
+              if end + 1 < len(lines) and "INFOPLIST_KEY_UIFileSharingEnabled = YES;" in lines[end + 1]:
+                  continue
+              indent = lines[end][:len(lines[end]) - len(lines[end].lstrip())]
+              lines.insert(end + 1, indent + "INFOPLIST_KEY_UIFileSharingEnabled = YES;")
+              inserted += 1
+
+          result = "\n".join(lines) + "\n"
+          if result.count("INFOPLIST_KEY_UIFileSharingEnabled = YES;") != 2:
+              raise SystemExit("Expected exactly two UIFileSharingEnabled settings after patch")
+          project.write_text(result)
+          print(f"Enabled Files app sharing in both SFI app configurations; inserted {inserted} setting(s)")
+          PY
+
+      - name: Remove temporary debugging instrumentation
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("sing-box-for-apple")
+
+          fp = root / "Library/Shared/FilePath.swift"
+          source = fp.read_text()
+          source, count = re.subn(
+              r'(?m)^\s*public static var diagnosticLogURL: URL \{[\s\S]*?public static func readDiagnosticLog\(\) -> String \{[\s\S]*?^\s*\}\s*',
+              '',
+              source,
+              count=1
+          )
+          if count != 1:
+              raise SystemExit(f"Expected one temporary diagnostic API block, found {count}")
+          source = re.sub(
+              r'(?m)^\s*NSLog\("\[sing-box\] App Group container unavailable; using local fallback directory: %@"[^\n]*\n',
+              '',
+              source
+          )
+          fp.write_text(source)
+
+          # Remove only call sites and network diagnostics introduced by us.
+          for path in root.rglob("*.swift"):
+              source = path.read_text()
+              lines = source.splitlines(keepends=True)
+              kept = [
+                  line for line in lines
+                  if "FilePath.appendDiagnosticLog(" not in line
+                  and "NETWORK_DIAG" not in line
+              ]
+              if kept != lines:
+                  path.write_text("".join(kept))
+
+          # The interface-filter diagnostics were also added to the Go core.
+          go_path = Path("sing-box/route/network.go")
+          if go_path.exists():
+              lines = go_path.read_text().splitlines(keepends=True)
+              markers = (
+                  "NETWORK_DIAG interfaces before net.FlagUp filter:",
+                  "NETWORK_DIAG interfaces after net.FlagUp filter: count="
+              )
+              for marker in markers:
+                  marker_index = next((i for i, line in enumerate(lines) if marker in line), None)
+                  if marker_index is None:
+                      raise SystemExit(f"Could not find temporary Go diagnostic marker: {marker}")
+                  block_start = next(
+                      (i for i in range(marker_index, -1, -1)
+                       if lines[i].strip() == "if C.IsDarwin {"),
+                      None
+                  )
+                  if block_start is None:
+                      raise SystemExit(f"Could not find enclosing Darwin block: {marker}")
+                  depth = 0
+                  block_end = None
+                  for i in range(block_start, len(lines)):
+                      depth += lines[i].count("{") - lines[i].count("}")
+                      if depth == 0:
+                          block_end = i + 1
+                          break
+                  if block_end is None:
+                      raise SystemExit(f"Unbalanced Go diagnostic block: {marker}")
+                  del lines[block_start:block_end]
+              source = "".join(lines)
+              if "NETWORK_DIAG" in source:
+                  raise SystemExit("Temporary Go network diagnostics remain")
+              go_path.write_text(source)
+
+          view = root / "ApplicationLibrary/Views/Profile/NewProfileView.swift"
+          source = view.read_text()
+          marker = 'Section("诊断") {'
+          if marker in source:
+              start = source.index(marker)
+              line_start = source.rfind("\n", 0, start) + 1
+              depth = 0
+              end = None
+              for pos in range(start, len(source)):
+                  if source[pos] == "{":
+                      depth += 1
+                  elif source[pos] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          end = pos + 1
+                          break
+              if end is None:
+                  raise SystemExit("Could not find end of temporary diagnostics section")
+              while end < len(source) and source[end] in " \t":
+                  end += 1
+              if end < len(source) and source[end] == "\n":
+                  end += 1
+              source = source[:line_start] + source[end:]
+          source = re.sub(
+              r'(?m)^private struct DiagnosticLogView: View \{[\s\S]*\Z',
+              '',
+              source,
+              count=1
+          )
+          source = source.replace('                          ShareLink("分享诊断日志", item: FilePath.diagnosticLogURL)\n', '')
+          view.write_text(source)
+
+          for path in root.rglob("*.swift"):
+              source = path.read_text()
+              if "appendDiagnosticLog" in source or "DiagnosticLogView" in source or "NETWORK_DIAG" in source:
+                  raise SystemExit(f"Temporary diagnostic code remains in {path}")
+          print("Temporary debugging instrumentation removed; author logging preserved.")
+          PY
+
+      - name: Build unsigned iOS IPA
+        env:
+          BASE_PACKAGE_IDENTIFIER: ${{ inputs.base_package_identifier || 'io.nekohasekai.sfamt1' }}
+          APP_GROUP_IDENTIFIER: ${{ inputs.app_group_identifier || 'group.2V688SXB74.3oyGlI' }}
+        run: |
+          chmod +x scripts/build-unsigned-ipa.sh
+          ./scripts/build-unsigned-ipa.sh sing-box-for-apple SFI
+
+      - name: Upload IPA, signing entitlements and crash diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: sing-box-author-source-ipa
+          path: |
+            output/*.ipa
+            output/signing-entitlements/**
+            output/diagnostics/**
+          if-no-files-found: error
+          retention-days: 90
+ -count=1 -timeout=90s > /tmp/ws-query-before.log 2>&1; then
+            cat /tmp/ws-query-before.log
+            echo "Original core did not reproduce the expected bug; refusing speculative patch"
+            exit 1
+          fi
+          cat /tmp/ws-query-before.log
+          grep -q 'WS_QUERY_MISMATCH' /tmp/ws-query-before.log
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("transport/v2raywebsocket/client.go")
+          s = path.read_text()
+          old = "\trequestURL.Path = options.Path\n\terr := badhttp.URLSetPath(&requestURL, options.Path)"
+          new = "\tpath, rawQuery, hasQuery := strings.Cut(options.Path, \"?\")\n\trequestURL.RawQuery = rawQuery\n\trequestURL.ForceQuery = hasQuery && rawQuery == \"\"\n\terr := badhttp.URLSetPath(&requestURL, path)"
+          if s.count(old) != 1:
+              raise SystemExit("Unexpected core URL parsing anchor")
+          path.write_text(s.replace(old, new, 1))
+          PY
+          gofmt -w transport/v2raywebsocket/client.go
+          go test ./transport/v2raywebsocket -run '^TestShallowWSQuery' -count=1 -v -timeout=90s
+          git diff --check
+          test "$(git diff --name-only)" = transport/v2raywebsocket/client.go
+          git diff -- transport/v2raywebsocket/client.go
+          echo "WS_QUERY_REGRESSION_OK"
 
       - name: Test upstream REALITY implementation
         working-directory: sing-box
@@ -907,90 +1748,6 @@ jobs:
               if "appendDiagnosticLog" in source or "DiagnosticLogView" in source or "NETWORK_DIAG" in source:
                   raise SystemExit(f"Temporary diagnostic code remains in {path}")
           print("Temporary debugging instrumentation removed; author logging preserved.")
-          PY
-
-      - name: Restore iOS copy-mode JSON profile import
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-          root = Path("sing-box-for-apple/ApplicationLibrary/Views/Profile")
-          menu = root / "NewProfileMenuView.swift"
-          view = root / "NewProfileView.swift"
-          helper = '''
-          #if os(iOS)
-          import UIKit
-
-          struct IOSCopyProfilePicker: UIViewControllerRepresentable {
-              let onPick: (URL) -> Void
-              func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
-              func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-                  let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json], asCopy: true)
-                  picker.allowsMultipleSelection = false
-                  picker.delegate = context.coordinator
-                  return picker
-              }
-              func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
-              final class Coordinator: NSObject, UIDocumentPickerDelegate {
-                  let onPick: (URL) -> Void
-                  init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
-                  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-                      if let url = urls.first { onPick(url) }
-                  }
-              }
-          }
-          #endif
-          '''
-          s = menu.read_text()
-          anchor = '                #if !os(tvOS)\n                    FormButton {\n                        showQRScanner = true'
-          assert s.count(anchor) == 1
-          s = s.replace(anchor, '''                #if os(iOS)
-                              FormButton {
-                                  showFileImporter = true
-                              } label: {
-                                  Label("Import from File", systemImage: "doc.badge.plus")
-                              }
-                          #endif
-          ''' + anchor, 1)
-          pattern = r'\.fileImporter\(\s*isPresented: \$showFileImporter,\s*allowedContentTypes: Self.importContentTypes,\s*allowsMultipleSelection: false\s*\) \{ result in\s*handleFileImport\(result\)\s*\}'
-          matches = list(re.finditer(pattern, s))
-          assert len(matches) == 2
-          m = matches[-1]
-          s = s[:m.start()] + '''.sheet(isPresented: $showFileImporter) {
-                          IOSCopyProfilePicker { url in
-                              do {
-                                  let content = try String(contentsOf: url, encoding: .utf8)
-                                  showFileImporter = false
-                                  localImportRequest = NewProfileView.LocalImportRequest(name: url.deletingPathExtension().lastPathComponent, configContent: content)
-                              } catch {
-                                  showFileImporter = false
-                                  alert = AlertState(action: "read imported profile file", error: error)
-                              }
-                          }
-                      }''' + s[m.end():]
-          menu.write_text(s + helper)
-          s = view.read_text()
-          anchor = 'FormPickerOption(false, String(localized: "Create New")),'
-          assert s.count(anchor) == 1
-          s = s.replace(anchor, anchor + '\n            FormPickerOption(true, String(localized: "Import")),', 1)
-          start = s.rfind('.fileImporter(')
-          assert start >= 0
-          end = s.index('\n            #endif', start)
-          s = s[:start] + '''.sheet(isPresented: $viewModel.pickerPresented) {
-                          IOSCopyProfilePicker { url in
-                              do {
-                                  viewModel.fileURL = url
-                                  viewModel.fileContent = try String(contentsOf: url, encoding: .utf8)
-                                  viewModel.pickerPresented = false
-                              } catch {
-                                  viewModel.fileContent = nil
-                                  viewModel.pickerPresented = false
-                                  viewModel.alert = AlertState(action: "read imported profile file", error: error)
-                              }
-                          }
-                      }''' + s[end:]
-          view.write_text(s)
-          print("Restored both iOS JSON import paths using copy mode")
           PY
 
       - name: Build unsigned iOS IPA
