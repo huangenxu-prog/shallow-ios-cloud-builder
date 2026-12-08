@@ -334,6 +334,35 @@ jobs:
           print("Added diagnostic-only logs for NWPath interfaces and Go net.FlagUp filtering")
           PY
 
+      - name: Restore gVisor compatibility for mixed TUN subscriptions
+        working-directory: sing-box
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("cmd/internal/build_libbox/main.go")
+          s = p.read_text()
+          anchor = 'darwinTags = append(darwinTags, "with_dhcp", "grpcnotrace")'
+          if s.count(anchor) != 1:
+              raise SystemExit("Unexpected Apple build tag declaration")
+          p.write_text(s.replace(anchor, 'darwinTags = append(darwinTags, "with_dhcp", "grpcnotrace", "with_gvisor")', 1))
+          PY
+          cat > /tmp/shallow_gvisor_test.go <<'GO'
+          package compatibility
+          import (
+              "testing"
+              tun "github.com/sagernet/sing-tun"
+          )
+          func TestGVisorIncluded(t *testing.T) {
+              if !tun.WithGVisor { t.Fatal("gVisor is not included") }
+              t.Log("GVISOR_FEATURE_OK")
+          }
+          GO
+          go test -tags with_gvisor -v /tmp/shallow_gvisor_test.go
+          GOOS=ios GOARCH=arm64 CGO_ENABLED=1 go list -tags with_gvisor -f '{{join .GoFiles " "}}' github.com/sagernet/sing-tun | grep -w stack_mixed.go
+          go test -tags with_gvisor ./transport/v2raywebsocket -run '^TestShallowWSQuery' -count=1 -v -timeout=90s
+          git diff -- cmd/internal/build_libbox/main.go
+
       - name: Build Libbox framework
         working-directory: sing-box
         run: |
