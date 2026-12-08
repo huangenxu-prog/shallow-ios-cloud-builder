@@ -1069,6 +1069,185 @@ jobs:
           print("APPLE_AUTO_REDIRECT_STUB_OK")
           PY
 
+      - name: Restore copy-mode JSON import and stabilize VPN startup
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path("sing-box-for-apple")
+          def one(s, a, b):
+              if s.count(a) != 1:
+                  raise SystemExit("Unexpected source anchor: " + a[:120])
+              return s.replace(a, b, 1)
+
+          view = root / "ApplicationLibrary/Views/Profile/NewProfileView.swift"
+          s = view.read_text()
+          marker = 'FormPickerOption(false, String(localized: "Create New")),'
+          s = one(s, marker, marker + '\n            FormPickerOption(true, String(localized: "Import")),')
+          start = s.rfind('.fileImporter(')
+          end = s.index('\n            #endif', start)
+          assert start >= 0 and 'isPresented: $viewModel.pickerPresented' in s[start:end]
+          s = s[:start] + '''.sheet(isPresented: $viewModel.pickerPresented) {
+                          ShallowCopyPicker(onPick: { url in
+                              do {
+                                  let content = try String(contentsOf: url, encoding: .utf8)
+                                  viewModel.fileURL = url
+                                  viewModel.fileContent = content
+                                  viewModel.pickerPresented = false
+                              } catch {
+                                  viewModel.fileURL = nil
+                                  viewModel.fileContent = nil
+                                  viewModel.pickerPresented = false
+                                  viewModel.alert = AlertState(action: "read imported profile file", error: error)
+                              }
+                          }, onCancel: {
+                              viewModel.pickerPresented = false
+                          })
+                      }''' + s[end:]
+          s = one(s, "import SwiftUI\n", "import SwiftUI\n#if os(iOS)\nimport UIKit\nimport UniformTypeIdentifiers\n#endif\n")
+          s += '''
+
+          #if os(iOS)
+          private struct ShallowCopyPicker: UIViewControllerRepresentable {
+              let onPick: (URL) -> Void
+              let onCancel: () -> Void
+
+              func makeCoordinator() -> Coordinator {
+                  Coordinator(onPick: onPick, onCancel: onCancel)
+              }
+              func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+                  let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json, .data], asCopy: true)
+                  picker.allowsMultipleSelection = false
+                  picker.delegate = context.coordinator
+                  return picker
+              }
+              func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+              final class Coordinator: NSObject, UIDocumentPickerDelegate {
+                  let onPick: (URL) -> Void
+                  let onCancel: () -> Void
+                  init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+                      self.onPick = onPick
+                      self.onCancel = onCancel
+                  }
+                  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+                      if let url = urls.first { onPick(url) } else { onCancel() }
+                  }
+                  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+                      onCancel()
+                  }
+              }
+          }
+          #endif
+          '''
+          view.write_text(s)
+          model = (root / "ApplicationLibrary/Views/Profile/NewProfileViewModel.swift").read_text()
+          assert "configContent = importedFileContent" in model
+          assert "let importedFileContent = await fileContent" in model
+
+          profile = root / "Library/Network/ExtensionProfile.swift"
+          s = profile.read_text()
+          s = one(s, "    private let isMock: Bool\n", "    private let isMock: Bool\n    private var startInProgress = false\n")
+          s = one(s, "        guard let manager else { return }\n        try await fetchProfile()", """        guard let manager else { return }
+                  guard !startInProgress else { return }
+                  startInProgress = true
+                  defer { startInProgress = false }
+                  try await manager.loadFromPreferences()
+                  guard manager.connection.status == .disconnected || manager.connection.status == .invalid else { return }
+                  try await fetchProfile()
+                  let options = try await prepareStartOptions()""")
+          s = one(s, "        try await manager.saveToPreferences()\n        let options = try await prepareStartOptions()\n        try manager.connection.startVPNTunnel(options: options)", """        try await manager.saveToPreferences()
+                  try await manager.loadFromPreferences()
+                  connection = manager.connection
+                  status = manager.connection.status
+                  connectedDate = manager.connection.connectedDate
+                  guard status == .disconnected || status == .invalid else { return }
+                  try manager.connection.startVPNTunnel(options: options)""")
+          profile.write_text(s)
+
+          # Preserve the original profile and only migrate strict JSON runtime copies.
+          migration = '''
+          private enum ShallowConfigMigration {
+              static func migrate(_ original: String) -> String {
+                  guard var config = (try? JSONSerialization.jsonObject(with: Data(original.utf8))) as? [String: Any] else {
+                      return original
+                  }
+                  var changed = false
+                  if var dns = config["dns"] as? [String: Any],
+                     dns.removeValue(forKey: "independent_cache") != nil {
+                      config["dns"] = dns
+                      changed = true
+                  }
+                  if var route = config["route"] as? [String: Any],
+                     var sets = route["rule_set"] as? [[String: Any]] {
+                      var routeChanged = false
+                      for index in sets.indices {
+                          guard sets[index]["type"] as? String == "remote",
+                                let detour = sets[index]["download_detour"] as? String else { continue }
+                          if !detour.isEmpty {
+                              if let existing = sets[index]["http_client"], !(existing is NSNull) {
+                                  if let value = existing as? String, value.isEmpty {
+                                  } else if let value = existing as? [String: Any], value.isEmpty {
+                                  } else {
+                                      continue
+                                  }
+                              }
+                              sets[index]["http_client"] = ["detour": detour]
+                          }
+                          sets[index].removeValue(forKey: "download_detour")
+                          routeChanged = true
+                      }
+                      if routeChanged {
+                          route["rule_set"] = sets
+                          config["route"] = route
+                          changed = true
+                      }
+                  }
+                  guard changed, let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]),
+                        let result = String(data: data, encoding: .utf8) else { return original }
+                  return result
+              }
+          }
+          '''
+          provider = root / "Library/Network/ExtensionProvider.swift"
+          s = provider.read_text()
+          s = one(s, "try commandServer!.startOrReloadService(configContent, options: options)", "try commandServer!.startOrReloadService(ShallowConfigMigration.migrate(configContent), options: options)")
+          s = one(s, "        do {\n            try await startService()\n        } catch {\n            #if os(macOS)", """        do {
+                      try await startService()
+                  } catch {
+                      #if os(iOS)
+                          stopService()
+                          commandServer?.close()
+                          commandServer = nil
+                      #endif
+                      #if os(macOS)""")
+          provider.write_text(s + migration)
+
+          tests = '''
+          let original = #"{"dns":{"independent_cache":true,"servers":[]},"route":{"rule_set":[{"type":"remote","download_detour":"proxy","url":"https://example.invalid/r.srs"},{"type":"remote","http_client":"existing"},{"type":"local","path":"local.srs"}],"final":"proxy"}}"#
+          let migrated = ShallowConfigMigration.migrate(original)
+          let config = try JSONSerialization.jsonObject(with: Data(migrated.utf8)) as! [String: Any]
+          let dns = config["dns"] as! [String: Any]
+          let route = config["route"] as! [String: Any]
+          let sets = route["rule_set"] as! [[String: Any]]
+          precondition(dns["independent_cache"] == nil)
+          precondition(sets[0]["download_detour"] == nil)
+          precondition((sets[0]["http_client"] as! [String: String])["detour"] == "proxy")
+          precondition(sets[0]["url"] as! String == "https://example.invalid/r.srs")
+          precondition(sets[1]["http_client"] as! String == "existing")
+          precondition(sets[2]["path"] as! String == "local.srs")
+          precondition(route["final"] as! String == "proxy")
+          precondition(ShallowConfigMigration.migrate(migrated) == migrated)
+          precondition(ShallowConfigMigration.migrate("invalid") == "invalid")
+          let conflict = #"{"route":{"rule_set":[{"type":"remote","download_detour":"proxy","http_client":"existing"}]}}"#
+          precondition(ShallowConfigMigration.migrate(conflict) == conflict)
+          print("CONFIG_MIGRATION_REGRESSION_OK")
+          '''
+          Path("/tmp/shallow_migration.swift").write_text("import Foundation\n" + migration + tests)
+          print("LOCAL_COPY_IMPORT_AND_VPN_STARTUP_PATCH_OK")
+          PY
+          swift /tmp/shallow_migration.swift
+          git -C sing-box-for-apple diff --check
+
       - name: Build unsigned iOS IPA
         env:
           BASE_PACKAGE_IDENTIFIER: ${{ inputs.base_package_identifier || 'io.nekohasekai.sfamt1' }}
