@@ -1162,6 +1162,21 @@ jobs:
                   connectedDate = manager.connection.connectedDate
                   guard status == .disconnected || status == .invalid else { return }
                   try manager.connection.startVPNTunnel(options: options)""")
+          s = one(s, "        try manager.connection.startVPNTunnel(options: options)", r"""        do {
+                      try manager.connection.startVPNTunnel(options: options)
+                  } catch {
+                      let original = error as NSError
+                      var detail = "\(original.domain) (\(original.code)): \(original.localizedDescription)"
+                      if #available(iOS 16.0, macOS 13.0, tvOS 17.0, *) {
+                          do {
+                              try await manager.connection.fetchLastDisconnectError()
+                          } catch {
+                              let last = error as NSError
+                              detail += "\nLast disconnect: \(last.domain) (\(last.code)): \(last.localizedDescription)"
+                          }
+                      }
+                      throw NSError(domain: original.domain, code: original.code, userInfo: [NSLocalizedDescriptionKey: detail, NSUnderlyingErrorKey: original])
+                  }""")
           profile.write_text(s)
 
           # Preserve the original profile and only migrate strict JSON runtime copies.
@@ -1172,6 +1187,16 @@ jobs:
                       return original
                   }
                   var changed = false
+                  if var inbounds = config["inbounds"] as? [[String: Any]] {
+                      for index in inbounds.indices where inbounds[index]["type"] as? String == "tun" {
+                          if let stack = inbounds[index]["stack"] as? String,
+                             ["system", "mixed", "gvisor", "go", ""].contains(stack) {
+                              inbounds[index].removeValue(forKey: "stack")
+                              changed = true
+                          }
+                      }
+                      config["inbounds"] = inbounds
+                  }
                   if var dns = config["dns"] as? [String: Any],
                      dns.removeValue(forKey: "independent_cache") != nil {
                       config["dns"] = dns
@@ -1240,6 +1265,12 @@ jobs:
           precondition(ShallowConfigMigration.migrate("invalid") == "invalid")
           let conflict = #"{"route":{"rule_set":[{"type":"remote","download_detour":"proxy","http_client":"existing"}]}}"#
           precondition(ShallowConfigMigration.migrate(conflict) == conflict)
+          let tun = #"{"inbounds":[{"type":"tun","stack":"mixed"},{"type":"tun","stack":"unknown"},{"type":"direct","stack":"system"}]}"#
+          let tunConfig = try JSONSerialization.jsonObject(with: Data(ShallowConfigMigration.migrate(tun).utf8)) as! [String: Any]
+          let inbounds = tunConfig["inbounds"] as! [[String: Any]]
+          precondition(inbounds[0]["stack"] == nil)
+          precondition(inbounds[1]["stack"] as? String == "unknown")
+          precondition(inbounds[2]["stack"] as? String == "system")
           print("CONFIG_MIGRATION_REGRESSION_OK")
           '''
           Path("/tmp/shallow_migration.swift").write_text("import Foundation\n" + migration + tests)
