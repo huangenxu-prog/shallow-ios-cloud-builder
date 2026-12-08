@@ -1014,6 +1014,32 @@ jobs:
           print("Temporary debugging instrumentation removed; author logging preserved.")
           PY
 
+      - name: Apply upstream Apple AutoRedirect compatibility stub
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("sing-box-for-apple/Library/Network/ExtensionPlatformInterface.swift")
+          s = p.read_text()
+          anchor = "    public func lookupUser(_ username: String?) throws -> LibboxPlatformUser {"
+          if s.count(anchor) != 1 or "func usePlatformAutoRedirect(" in s or "func createAutoRedirect(" in s:
+              raise SystemExit("Unexpected Apple platform interface; refusing duplicate or ambiguous patch")
+          # Exact upstream method bodies from SagerNet/sing-box-for-apple
+          # commit 28833ddc01c2883860f5ce9159b268c06a06fd66.
+          stub = '''    public func usePlatformAutoRedirect() -> Bool {
+                  false
+              }
+
+              public func createAutoRedirect(_: Data?, handler _: (any LibboxAutoRedirectHandlerProtocol)?) throws -> any LibboxAutoRedirectSessionProtocol {
+                  throw NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
+                      NSLocalizedDescriptionKey: "auto redirect is not supported on Apple platforms",
+                  ])
+              }
+
+          '''
+          p.write_text(s.replace(anchor, stub + anchor, 1))
+          print("APPLE_AUTO_REDIRECT_STUB_OK")
+          PY
+
       - name: Build unsigned iOS IPA
         env:
           BASE_PACKAGE_IDENTIFIER: ${{ inputs.base_package_identifier || 'io.nekohasekai.sfamt1' }}
