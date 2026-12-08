@@ -1243,6 +1243,10 @@ jobs:
           print("CONFIG_MIGRATION_REGRESSION_OK")
           '''
           Path("/tmp/shallow_migration.swift").write_text("import Foundation\n" + migration + tests)
+          # Clean whitespace introduced by earlier profile patches before the strict diff gate.
+          for name in ("NewProfileMenuView.swift", "NewProfileView.swift"):
+              p = root / "ApplicationLibrary/Views/Profile" / name
+              p.write_text("\n".join(line.rstrip(" \t") for line in p.read_text().split("\n")))
           print("LOCAL_COPY_IMPORT_AND_VPN_STARTUP_PATCH_OK")
           PY
           swift /tmp/shallow_migration.swift
