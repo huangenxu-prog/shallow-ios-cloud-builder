@@ -1,0 +1,73 @@
+name: MarkEdit iOS original preview IPA
+
+on:
+  push:
+    branches:
+      - preview/markedit-ios-20261230
+    paths:
+      - .github/workflows/build-markedit-preview.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - name: Fetch pinned original iOS port
+        run: |
+          git init upstream
+          git -C upstream fetch --depth 1 https://github.com/ciriguaya/MarkEdit_iOS.git 1f401816cea8fc7e2b0950cdd1f22b32ccd158ae
+          git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream rev-parse HEAD
+
+      - name: Select Xcode
+        run: |
+          python3 - <<'PY'
+          import glob, os, re
+          paths=glob.glob('/Applications/Xcode_26*.app')
+          if paths:
+              def version(p):
+                  return tuple(int(n) for n in re.findall(r'\d+', os.path.basename(p)))
+              best=max(paths,key=version)
+              with open(os.environ['GITHUB_ENV'],'a') as f:
+                  f.write('DEVELOPER_DIR='+best+'/Contents/Developer\n')
+          PY
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.x'
+
+      - name: Compile editor resources
+        working-directory: upstream/CoreEditor
+        run: |
+          corepack enable
+          yarn install --immutable
+          yarn codegen
+          yarn exec vite build
+          yarn exec vite build -c src/@light/vite.config.mts
+
+      - name: Compile original iOS app
+        working-directory: upstream
+        run: |
+          xcodebuild -version
+          xcodebuild -project MarkEdit.xcodeproj -scheme MarkEditiOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/markedit-dd" -skipPackagePluginValidation build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload out
+          cp -R "$RUNNER_TEMP/markedit-dd/Build/Products/Release-iphoneos/MarkEditiOS.app" Payload/
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/MarkEditiOS.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/MarkEditiOS.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/MarkEditiOS.app/Info.plist
+          ditto -c -k --keepParent Payload out/MarkEdit-iOS-1.0-1f40181.ipa
+          shasum -a 256 out/*.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MarkEdit-iOS-original-preview
+          path: out/*.ipa
+          if-no-files-found: error
+          retention-days: 7
