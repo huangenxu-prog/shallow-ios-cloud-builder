@@ -49,6 +49,34 @@ jobs:
           yarn exec vite build
           yarn exec vite build -c src/@light/vite.config.mts
 
+      - name: Apply checked Sendable conformance to generated bridge value types
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          expected = {
+              'MenuItemState', 'WebBridgeCoreGetEditorStateReturnType',
+              'ReadableContentPair', 'ReadableContent', 'LineEndings',
+              'SearchCounterInfo', 'HeadingInfo', 'WebRect',
+          }
+          found = set()
+          pattern = re.compile(r'(public (?:struct|enum) (' + '|'.join(sorted(expected)) + r'):[^\n{]*Codable)(\s*\{)')
+          paths = list(Path('MarkEditKit/Sources/Bridge/Web/Generated').glob('*.swift'))
+          paths += [Path('MarkEditCore/Sources/EditorSharedTypes.swift')]
+          for path in paths:
+              original = path.read_text()
+              def add_sendable(match):
+                  found.add(match.group(2))
+                  return match.group(1) + ', Sendable' + match.group(3)
+              updated = pattern.sub(add_sendable, original)
+              if original != updated:
+                  path.write_text(updated)
+          if found != expected:
+              raise SystemExit(f'Unexpected generated bridge declarations: {found}')
+          PY
+          git diff -- MarkEditKit/Sources/Bridge/Web/Generated MarkEditCore/Sources/EditorSharedTypes.swift
+
       - name: Compile original iOS app
         working-directory: upstream
         run: |
