@@ -1,0 +1,64 @@
+name: GPUPixel original iOS demo IPA
+
+on:
+  push:
+    branches:
+      - preview/gpupixel-ios-20261230
+    paths:
+      - .github/workflows/build-gpupixel-preview.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - name: Fetch pinned official demo
+        run: |
+          git init upstream
+          git -C upstream fetch --depth 1 https://github.com/pixpark/gpupixel.git f33abfa5a802e0dfb04b98f9240a4f24b9d0eb96
+          git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream rev-parse HEAD
+
+      - name: Install matching official ARM64 framework
+        run: |
+          curl -fL --retry 3 https://github.com/pixpark/gpupixel/releases/download/v1.3.1/gpupixel_ios_arm64.zip -o "$RUNNER_TEMP/gpupixel.zip"
+          echo '98a648e4ac6f1b41caf20b5f45426aade7bf7f5a4384918a6ac0e8a4fe51a7e9  '"$RUNNER_TEMP/gpupixel.zip" | shasum -a 256 -c -
+          mkdir -p upstream/output
+          unzip -q "$RUNNER_TEMP/gpupixel.zip" -d upstream/output
+          test -f upstream/output/lib/gpupixel.framework/gpupixel
+          file upstream/output/lib/gpupixel.framework/gpupixel
+
+      - name: Compile official demo
+        working-directory: upstream/demo/ios
+        run: |
+          xcodebuild -version
+          xcodebuild -project demo.xcodeproj -scheme demo -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/gpupixel-dd" build ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload out
+          cp -R "$RUNNER_TEMP/gpupixel-dd/Build/Products/Release-iphoneos/demo.app" Payload/
+          APP=Payload/demo.app
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          file "$APP/demo"
+          test -s "$APP/Frameworks/gpupixel.framework/gpupixel"
+          test -s "$APP/Frameworks/gpupixel.framework/models/face_align.mars_model"
+          test -s "$APP/Frameworks/gpupixel.framework/models/face_det.mars_model"
+          test -s "$APP/Frameworks/gpupixel.framework/res/lookup_skin.png"
+          otool -L "$APP/demo"
+          ditto -c -k --keepParent Payload out/GPUPixel-iOS-Demo-1.3.1.ipa
+          shasum -a 256 out/*.ipa
+          unzip -tq out/*.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GPUPixel-iOS-Demo-1.3.1
+          path: out/*.ipa
+          if-no-files-found: error
+          retention-days: 7
